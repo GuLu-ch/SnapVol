@@ -10,21 +10,32 @@ export const BACKEND_NAMES = ['windows', 'linux', 'macos', 'demo'];
 
 /** Resolve the backend name from an explicit value, env var or platform. */
 export function resolveBackendName(explicit) {
-  const chosen = String(explicit || process.env.SNAPVOL_BACKEND || '')
+  let chosen = String(explicit || process.env.SNAPVOL_BACKEND || '')
     .trim()
     .toLowerCase();
-  if (chosen) return chosen;
 
-  switch (process.platform) {
-    case 'win32':
-      return 'windows';
-    case 'darwin':
-      return 'macos';
-    case 'linux':
-      return 'linux';
-    default:
-      throw new AudioBackendError(`当前平台不受支持：${process.platform}`);
+  if (!chosen) {
+    switch (process.platform) {
+      case 'win32':
+        chosen = 'windows';
+        break;
+      case 'darwin':
+        chosen = 'macos';
+        break;
+      case 'linux':
+        chosen = 'linux';
+        break;
+      default:
+        throw new AudioBackendError(`当前平台不受支持：${process.platform}`);
+    }
   }
+
+  if (!BACKEND_NAMES.includes(chosen)) {
+    throw new AudioBackendError(
+      `未知的音频后端：${chosen}（可选：${BACKEND_NAMES.join('、')}）`,
+    );
+  }
+  return chosen;
 }
 
 /** Create a backend instance for the given (or auto-detected) name. */
