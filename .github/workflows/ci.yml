@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # Runtime and tests use only Node.js built-ins, so no npm install is needed.
+      - name: Run tests
+        run: node --test
+
+      - name: Check runtime dependencies are empty
+        shell: bash
+        run: |
+          node -e "const pkg = require('./package.json'); const deps = Object.keys(pkg.dependencies || {}); if (deps.length > 0) { console.error('Runtime dependencies must stay empty:', deps); process.exit(1); } console.log('runtime dependencies: 0');"
+
+  e2e:
+    name: Browser E2E (demo mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dev dependencies
+        run: npm ci
+
+      - name: Check for a system browser
+        run: |
+          for candidate in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/microsoft-edge; do
+            if [ -x "$candidate" ]; then
+              echo "Using browser: $candidate"
+              echo "SNAPVOL_E2E_BROWSER=$candidate" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+
+      - name: Run browser checks
+        run: npm run test:e2e
+
+  windows-real-audio:
+    name: Windows real audio smoke
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The test skips itself when the runner has no active output device.
+      - name: Run opt-in hardware smoke test
+        env:
+          SNAPVOL_TEST_REAL_AUDIO: '1'
+        run: node --test
