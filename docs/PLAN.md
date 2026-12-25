@@ -139,7 +139,7 @@ python -m snapvol [--host 0.0.0.0] [--port 8080] [--password 密码] [--demo]
 
 ```text
 SnapVol/
-├── src/snapvol/
+├── snapvol/
 │   ├── __init__.py / __main__.py
 │   ├── app.py            # Flask 应用与 API 路由
 │   ├── auth.py           # 可选密码、会话、登录限流
