@@ -191,6 +191,8 @@ SnapVol/
 | 6 | 完整 README、API 文档、截图资源 | `docs: write README and API reference` |
 | 7 | GitHub Actions CI | `ci: add test workflow` |
 
+> 进度（2026-12-25）：阶段 0–7 全部完成。CI 在 Ubuntu / Windows、Node.js 20 / 22 / 24 上通过，覆盖单元与 API 测试、浏览器端到端测试（demo 模式）以及 Windows 真实音频冒烟测试（无输出设备时自动跳过）。
+
 每完成一个阶段运行测试、检查 diff，并推送到 `origin/main`。
 
 ## 10. 测试策略
