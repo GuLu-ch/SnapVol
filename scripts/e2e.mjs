@@ -111,7 +111,8 @@ async function waitFor(check, label, timeout = 6000) {
   let lastError = null;
   while (Date.now() < deadline) {
     try {
-      if (await check()) return;
+      const result = await check();
+      if (result) return result;
     } catch (error) {
       lastError = error;
     }
@@ -158,6 +159,13 @@ async function viewportMetrics(page) {
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
   }));
+}
+
+async function setRestoreInputs(page, volume, seconds) {
+  await page.locator('#restore-volume').fill(String(volume));
+  await page.locator('#restore-volume').blur();
+  await page.locator('#restore-seconds').fill(String(seconds));
+  await page.locator('#restore-seconds').blur();
 }
 
 async function openApp(browser, base, contextOptions = {}) {
@@ -240,6 +248,105 @@ async function runDemoChecks(browser, demoBase) {
   await waitForServerState(demoBase, (state) => state.volume === 81 && !state.muted, '服务端 81 且未静音');
   ok('静音按钮、状态徽标与向上步进自动取消静音');
 
+  // ---------------------------------------------------- one-click restore
+  assert.equal(await page.locator('#restore-volume').inputValue(), '50');
+  assert.equal(await page.locator('#restore-seconds').inputValue(), '3');
+  assert.match(await page.locator('#restore-btn').getAttribute('aria-label'), /50%.*3 秒/);
+  ok('一键恢复默认设置为 50% / 3 秒');
+
+  await setRestoreInputs(page, 30, 0.5);
+  assert.equal(await page.evaluate(() => localStorage.getItem('snapvol.restoreVolume')), '30');
+  assert.equal(await page.evaluate(() => localStorage.getItem('snapvol.restoreSeconds')), '0.5');
+  await resetState(demoBase, { volume: 10, muted: false });
+  await waitForText(page, '#volume-value', '10');
+  await page.locator('#restore-btn').click();
+  await waitFor(
+    async () =>
+      (await page.locator('#restore-btn').isDisabled()) &&
+      (await page.locator('#restore-btn-text').textContent()) === '恢复中',
+    '恢复按钮进入过渡状态',
+  );
+  const firstFadeMid = await waitFor(async () => {
+    const value = Number((await page.locator('#volume-value').textContent())?.trim());
+    return value > 10 && value < 30 ? value : null;
+  }, '平滑过渡中出现中间音量');
+  assert.ok(firstFadeMid > 10 && firstFadeMid < 30);
+  await waitFor(
+    async () =>
+      (await page.locator('#volume-value').textContent())?.trim() === '30' &&
+      !(await page.locator('#restore-btn').isDisabled()) &&
+      (await page.locator('#restore-btn-text').textContent()) === '恢复',
+    '平滑恢复到 30% 完成',
+  );
+  await waitForServerState(demoBase, (state) => state.volume === 30 && !state.muted, '服务端恢复到 30');
+  ok('自定义目标 30% / 0.5 秒：平滑过渡并持久化设置');
+
+  // Muted: fade in audibly from zero instead of jumping to the old volume.
+  await resetState(demoBase, { volume: 50, muted: true });
+  await waitFor(
+    async () =>
+      (await page.locator('#volume-value').textContent())?.trim() === '50' &&
+      (await page.locator('#mute-btn').getAttribute('aria-pressed')) === 'true',
+    '进入 50% 静音状态',
+  );
+  await setRestoreInputs(page, 30, 0.6);
+  await page.locator('#restore-btn').click();
+  const mutedFadeMid = await waitFor(async () => {
+    const value = Number((await page.locator('#volume-value').textContent())?.trim());
+    return value >= 1 && value < 30 ? value : null;
+  }, '静音状态从 0 开始渐入');
+  assert.ok(mutedFadeMid >= 1 && mutedFadeMid < 30);
+  await waitFor(
+    async () =>
+      (await page.locator('#volume-value').textContent())?.trim() === '30' &&
+      (await page.locator('#mute-btn').getAttribute('aria-pressed')) === 'false' &&
+      !(await page.locator('#restore-btn').isDisabled()),
+    '静音渐入完成',
+  );
+  await waitForServerState(demoBase, (state) => state.volume === 30 && !state.muted, '静音渐入到 30 且取消静音');
+  ok('静音时从 0 平滑渐入到目标音量并自动取消静音');
+
+  // Any main control cancels an active fade immediately.
+  await resetState(demoBase, { volume: 0, muted: false });
+  await waitForText(page, '#volume-value', '0');
+  await setRestoreInputs(page, 100, 5);
+  await page.locator('#restore-btn').click();
+  await waitFor(async () => page.locator('#restore-btn').isDisabled(), '5 秒长过渡开始');
+  await waitFor(async () => {
+    const value = Number((await page.locator('#volume-value').textContent())?.trim());
+    return value >= 2 && value < 100;
+  }, '长过渡产生中间音量');
+  const cancelStarted = Date.now();
+  await page.locator('#up-btn').click();
+  await waitFor(
+    async () =>
+      !(await page.locator('#restore-btn').isDisabled()) &&
+      (await page.locator('#restore-btn-text').textContent()) === '恢复',
+    '用户操作后恢复按钮复位',
+  );
+  assert.ok(Date.now() - cancelStarted < 2000, '取消恢复过渡不够及时');
+  await sleep(250);
+  const afterCancel = await apiCall(demoBase, '/api/state');
+  assert.ok(afterCancel.volume >= 3 && afterCancel.volume < 100, `过渡未被取消：${afterCancel.volume}`);
+  await waitForText(page, '#volume-value', String(afterCancel.volume));
+  await sleep(250);
+  const stable = await apiCall(demoBase, '/api/state');
+  assert.equal(stable.volume, afterCancel.volume, '取消后渐变仍在继续');
+  ok('过渡中点击其他控制会立即停止渐变并执行新操作');
+
+  // Clamp inputs and keep a known setting for the reload check.
+  await page.locator('#restore-volume').fill('150');
+  await page.locator('#restore-volume').blur();
+  await page.locator('#restore-seconds').fill('99');
+  await page.locator('#restore-seconds').blur();
+  assert.equal(await page.locator('#restore-volume').inputValue(), '100');
+  assert.equal(await page.locator('#restore-seconds').inputValue(), '60');
+  await page.locator('#restore-volume').fill('');
+  await page.locator('#restore-volume').blur();
+  assert.equal(await page.locator('#restore-volume').inputValue(), '100');
+  await setRestoreInputs(page, 30, 0.5);
+  ok('恢复目标与秒数输入自动夹紧到 0–100 / 0–60');
+
   await resetState(demoBase, { volume: 42, muted: false });
   await waitForText(page, '#volume-value', '42');
   await page.locator('.step-option[data-step="10"]').click();
@@ -291,7 +398,9 @@ async function runDemoChecks(browser, demoBase) {
   await waitForSync(page);
   await waitForText(page, '#volume-value', '43');
   assert.equal(await page.locator('.step-option[data-step="1"]').getAttribute('aria-pressed'), 'true');
-  ok('刷新后恢复服务端状态与步进偏好');
+  assert.equal(await page.locator('#restore-volume').inputValue(), '30');
+  assert.equal(await page.locator('#restore-seconds').inputValue(), '0.5');
+  ok('刷新后恢复服务端状态、步进与恢复设置');
 
   assert.deepEqual(pageErrors, [], `页面控制台错误：${pageErrors.join('；')}`);
   assert.deepEqual(page2Errors, [], `第二页面控制台错误：${page2Errors.join('；')}`);
@@ -410,6 +519,22 @@ async function runLayoutChecks(browser, demoBase) {
   assert.deepEqual(errors, [], `桌面页面控制台错误：${errors.join('；')}`);
   await desktop.context.close();
   ok('1280×900 居中卡片布局、快捷键提示可见、无控制台错误');
+
+  const laptop = await openApp(browser, demoBase, {
+    viewport: { width: 1366, height: 768 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+  });
+  const laptopMetrics = await viewportMetrics(laptop.page);
+  assert.ok(
+    laptopMetrics.scrollWidth <= laptopMetrics.innerWidth &&
+      laptopMetrics.scrollHeight <= laptopMetrics.innerHeight,
+    `1366×768 布局溢出：${JSON.stringify(laptopMetrics)}`,
+  );
+  assert.equal(await laptop.page.locator('.shortcut-hint').isVisible(), true);
+  await laptop.context.close();
+  ok('1366×768 笔记本视口完整显示卡片与快捷键提示');
 }
 
 async function main() {
