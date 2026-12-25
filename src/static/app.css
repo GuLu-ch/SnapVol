@@ -1038,6 +1038,159 @@ input:focus-visible {
   box-shadow: inset 0 0 0 1px rgba(94, 234, 212, 0.25);
 }
 
+/* ------------------------------------------------------ restore bar */
+
+.restore-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 7px 8px 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: rgba(148, 163, 184, 0.055);
+}
+
+.restore-title {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.restore-title svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.restore-fields {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.restore-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: text;
+}
+
+.restore-input {
+  width: 44px;
+  height: 32px;
+  padding: 0 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  color: var(--text);
+  background: rgba(7, 11, 20, 0.55);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.restore-input--seconds {
+  width: 42px;
+}
+
+.restore-input::-webkit-outer-spin-button,
+.restore-input::-webkit-inner-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+.restore-input:hover {
+  border-color: rgba(148, 163, 184, 0.42);
+}
+
+.restore-input:focus {
+  outline: none;
+  border-color: rgba(94, 234, 212, 0.55);
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.1);
+}
+
+.restore-unit {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.restore-go {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid rgba(94, 234, 212, 0.3);
+  border-radius: 10px;
+  color: #99f6e4;
+  background: rgba(94, 234, 212, 0.12);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    opacity 0.2s ease,
+    transform 0.12s ease;
+}
+
+.restore-go:hover {
+  border-color: rgba(94, 234, 212, 0.45);
+  color: #ccfbf1;
+  background: rgba(94, 234, 212, 0.2);
+}
+
+.restore-go:active {
+  transform: scale(0.96);
+}
+
+.restore-go:disabled {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.restore-go:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.restore-go-icon {
+  display: inline-block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+.restore-go.is-busy .restore-go-icon {
+  animation: spin 0.9s linear infinite;
+}
+
 .footer {
   display: flex;
   align-items: center;
@@ -1132,7 +1285,7 @@ kbd {
   }
 }
 
-@media (min-width: 600px) and (min-height: 700px) {
+@media (min-width: 600px) and (min-height: 720px) {
   .app-view {
     align-items: center;
     padding: 32px 20px;
@@ -1163,6 +1316,55 @@ kbd {
 
   .footer {
     padding-top: 18px;
+  }
+}
+
+/* Shorter desktop/laptop windows: keep the whole card on screen. */
+@media (min-width: 600px) and (min-height: 720px) and (max-height: 860px) {
+  :root {
+    --ring-size: 236px;
+  }
+
+  .app-view {
+    padding: 16px 20px;
+  }
+
+  .shell {
+    padding: 18px 28px 16px;
+    border-radius: 30px;
+  }
+
+  .hero {
+    gap: 10px;
+    padding: 12px 0 10px;
+  }
+
+  .controls {
+    gap: 10px;
+  }
+
+  .round-btn {
+    width: 62px;
+    height: 62px;
+  }
+
+  .mute-btn {
+    width: 70px;
+    height: 70px;
+  }
+
+  .round-btn .btn-icon {
+    width: 24px;
+    height: 24px;
+  }
+
+  .mute-btn .btn-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .footer {
+    padding-top: 10px;
   }
 }
 
@@ -1213,6 +1415,144 @@ kbd {
   .footer {
     min-height: 26px;
     padding-top: 8px;
+  }
+}
+
+/* Very short phones (e.g. 320x568): tighten vertical spacing so nothing scrolls. */
+@media (max-height: 620px) {
+  :root {
+    --ring-size: 158px;
+  }
+
+  .hero {
+    gap: 6px;
+    padding: 0;
+  }
+
+  .ring-icon-wrap {
+    width: 21px;
+    height: 21px;
+    margin-bottom: 0;
+  }
+
+  #volume-value {
+    font-size: 46px;
+  }
+
+  .volume-unit {
+    font-size: 18px;
+  }
+
+  .mute-badge {
+    margin-top: 4px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+  }
+
+  .device-chip {
+    min-height: 28px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+  }
+
+  .controls {
+    gap: 6px;
+    padding-top: 0;
+  }
+
+  .button-row {
+    gap: 18px;
+    padding: 0;
+  }
+
+  .round-btn {
+    width: 50px;
+    height: 50px;
+  }
+
+  .mute-btn {
+    width: 58px;
+    height: 58px;
+  }
+
+  .round-btn .btn-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .mute-btn .btn-icon {
+    width: 24px;
+    height: 24px;
+  }
+
+  .step-row {
+    padding-top: 0;
+  }
+
+  .segmented {
+    padding: 2px;
+  }
+
+  .step-option {
+    min-width: 38px;
+    height: 26px;
+  }
+
+  .restore-bar {
+    min-height: 38px;
+    padding: 4px 6px 4px 9px;
+    border-radius: 14px;
+  }
+
+  .restore-title {
+    gap: 4px;
+    font-size: 11.5px;
+  }
+
+  .restore-title svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .restore-fields {
+    gap: 5px;
+  }
+
+  .restore-input {
+    width: 40px;
+    height: 28px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+
+  .restore-input--seconds {
+    width: 38px;
+  }
+
+  .restore-go {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+  }
+
+  .restore-go-icon {
+    width: 12px;
+    height: 12px;
+  }
+
+  .slider-wrap {
+    gap: 2px;
+  }
+
+  .slider-scale {
+    font-size: 10px;
+  }
+
+  .footer {
+    min-height: 20px;
+    padding-top: 4px;
+    font-size: 10.5px;
   }
 }
 

@@ -9,6 +9,12 @@
 const STEP_KEY = 'snapvol.step';
 const STEP_OPTIONS = [1, 5, 10];
 const DEFAULT_STEP = 5;
+const RESTORE_VOLUME_KEY = 'snapvol.restoreVolume';
+const RESTORE_SECONDS_KEY = 'snapvol.restoreSeconds';
+const DEFAULT_RESTORE_VOLUME = 50;
+const DEFAULT_RESTORE_SECONDS = 3;
+const MAX_RESTORE_VOLUME = 100;
+const MAX_RESTORE_SECONDS = 60;
 const POLL_INTERVAL_MS = 2500;
 const EVENT_SOURCE_CLOSED = 2;
 
@@ -42,6 +48,10 @@ const els = {
   muteUse: byId('mute-use'),
   upBtn: byId('up-btn'),
   stepButtons: Array.from(document.querySelectorAll('.step-option')),
+  restoreVolumeInput: byId('restore-volume'),
+  restoreSecondsInput: byId('restore-seconds'),
+  restoreBtn: byId('restore-btn'),
+  restoreBtnText: byId('restore-btn-text'),
   appVersion: byId('app-version'),
   toast: byId('toast'),
 };
@@ -63,6 +73,8 @@ const state = {
   queue: [],
   processing: false,
   step: readStoredStep(),
+  restoreVolume: readStoredRestoreVolume(),
+  restoreSeconds: readStoredRestoreSeconds(),
   eventSource: null,
   pollTimer: null,
   syncStatus: 'connecting',
@@ -85,6 +97,44 @@ function readStoredStep() {
     // localStorage can be unavailable in private mode; fall back to default.
   }
   return DEFAULT_STEP;
+}
+
+function roundRestoreSeconds(value) {
+  return Math.round(value * 10) / 10;
+}
+
+function readStoredRestoreVolume() {
+  try {
+    const raw = localStorage.getItem(RESTORE_VOLUME_KEY);
+    if (raw !== null) {
+      const value = Number(raw);
+      if (Number.isFinite(value)) {
+        return Math.max(0, Math.min(MAX_RESTORE_VOLUME, Math.round(value)));
+      }
+    }
+  } catch {
+    // Ignore storage failures; fall back to the default target.
+  }
+  return DEFAULT_RESTORE_VOLUME;
+}
+
+function readStoredRestoreSeconds() {
+  try {
+    const raw = localStorage.getItem(RESTORE_SECONDS_KEY);
+    if (raw !== null) {
+      const value = Number(raw);
+      if (Number.isFinite(value)) {
+        return roundRestoreSeconds(Math.max(0, Math.min(MAX_RESTORE_SECONDS, value)));
+      }
+    }
+  } catch {
+    // Ignore storage failures; fall back to the default duration.
+  }
+  return DEFAULT_RESTORE_SECONDS;
+}
+
+function formatRestoreSeconds(value) {
+  return String(roundRestoreSeconds(value));
 }
 
 function haptic(ms) {
@@ -159,6 +209,10 @@ const api = {
   setVolume: (volume) => apiRequest('/api/volume', { method: 'PUT', body: { volume } }),
   stepVolume: (delta) =>
     apiRequest('/api/volume/step', { method: 'POST', body: { delta } }),
+  restoreVolume: (volume, seconds) =>
+    apiRequest('/api/volume/restore', { method: 'POST', body: { volume, seconds } }),
+  cancelRestore: () =>
+    apiRequest('/api/volume/restore/cancel', { method: 'POST', body: {} }),
   setMuted: (muted) => apiRequest('/api/mute', { method: 'POST', body: { muted } }),
 };
 
@@ -208,6 +262,21 @@ function makeMuteAction(muted) {
     },
     run() {
       return api.setMuted(this.muted);
+    },
+  };
+}
+
+function makeRestoreAction(volume, seconds) {
+  return {
+    type: 'restore',
+    volume,
+    seconds,
+    // The fade progress comes from SSE/polling; never jump the UI to the target.
+    optimistic(view) {
+      return view;
+    },
+    run() {
+      return api.restoreVolume(this.volume, this.seconds);
     },
   };
 }
@@ -314,6 +383,7 @@ function renderSteps() {
 
 function render() {
   renderSteps();
+  updateRestoreButton();
   const view = displayState();
   if (!view) return;
 
@@ -362,6 +432,75 @@ function setStep(step) {
     // Ignore storage failures; the in-memory step still works.
   }
   render();
+}
+
+// ------------------------------------------------------------- restore setup
+
+function restoreInQueue() {
+  return state.queue.some((action) => action.type === 'restore');
+}
+
+function restoreInFlight() {
+  return state.processing && state.queue[0]?.type === 'restore';
+}
+
+function updateRestoreButton() {
+  const busy = restoreInQueue();
+  els.restoreBtn.disabled = busy;
+  els.restoreBtn.classList.toggle('is-busy', busy);
+  els.restoreBtnText.textContent = busy ? '恢复中' : '恢复';
+
+  if (busy) {
+    els.restoreBtn.setAttribute('aria-label', '正在恢复音量，使用其他控制可立即停止');
+    els.restoreBtn.title = '正在平滑恢复；使用其他控制可立即停止';
+  } else {
+    const seconds = formatRestoreSeconds(state.restoreSeconds);
+    els.restoreBtn.setAttribute(
+      'aria-label',
+      `一键恢复到 ${state.restoreVolume}%，过渡 ${seconds} 秒`,
+    );
+    els.restoreBtn.title = `一键恢复到 ${state.restoreVolume}%，${seconds} 秒平滑过渡`;
+  }
+}
+
+function syncRestoreInputs() {
+  els.restoreVolumeInput.value = String(state.restoreVolume);
+  els.restoreSecondsInput.value = formatRestoreSeconds(state.restoreSeconds);
+}
+
+function readRestoreInputs() {
+  const volumeText = els.restoreVolumeInput.value.trim();
+  let volume = state.restoreVolume;
+  if (volumeText !== '') {
+    const numeric = Number(volumeText);
+    if (Number.isFinite(numeric)) {
+      volume = Math.max(0, Math.min(MAX_RESTORE_VOLUME, Math.round(numeric)));
+    }
+  }
+
+  const secondsText = els.restoreSecondsInput.value.trim();
+  let seconds = state.restoreSeconds;
+  if (secondsText !== '') {
+    const numeric = Number(secondsText);
+    if (Number.isFinite(numeric)) {
+      seconds = roundRestoreSeconds(Math.max(0, Math.min(MAX_RESTORE_SECONDS, numeric)));
+    }
+  }
+  return { volume, seconds };
+}
+
+function commitRestoreInputs() {
+  const { volume, seconds } = readRestoreInputs();
+  state.restoreVolume = volume;
+  state.restoreSeconds = seconds;
+  try {
+    localStorage.setItem(RESTORE_VOLUME_KEY, String(volume));
+    localStorage.setItem(RESTORE_SECONDS_KEY, String(seconds));
+  } catch {
+    // Ignore storage failures; the in-memory settings still work.
+  }
+  syncRestoreInputs();
+  updateRestoreButton();
 }
 
 function setSyncStatus(status, label) {
@@ -603,6 +742,7 @@ async function handleLoginSubmit(event) {
 async function handleLogout() {
   if (els.logoutBtn.disabled) return;
   els.logoutBtn.disabled = true;
+  cancelRestoreIfInFlight();
   try {
     await api.logout();
     state.authenticated = false;
@@ -620,8 +760,16 @@ async function handleLogout() {
 
 // -------------------------------------------------------------------- actions
 
+function cancelRestoreIfInFlight() {
+  if (!restoreInFlight()) return;
+  // Fire and forget: the restore request resolves early once the server cancels
+  // the fade, which then lets the queued user action run immediately.
+  void api.cancelRestore().catch(() => {});
+}
+
 function triggerStep(delta) {
   if (state.view !== 'app' || !state.base) return;
+  cancelRestoreIfInFlight();
   enqueueAction(makeStepAction(delta));
   haptic(8);
 }
@@ -630,7 +778,15 @@ function triggerMute() {
   if (state.view !== 'app') return;
   const view = displayState();
   if (!view) return;
+  cancelRestoreIfInFlight();
   enqueueAction(makeMuteAction(!view.muted));
+  haptic(10);
+}
+
+function triggerRestore() {
+  if (state.view !== 'app' || !state.base || restoreInQueue()) return;
+  commitRestoreInputs();
+  enqueueAction(makeRestoreAction(state.restoreVolume, state.restoreSeconds));
   haptic(10);
 }
 
@@ -669,8 +825,21 @@ function bindEvents() {
 
   els.volumeSlider.addEventListener('input', () => {
     if (state.view !== 'app' || !state.base) return;
+    cancelRestoreIfInFlight();
     enqueueSetVolume(Number(els.volumeSlider.value));
   });
+
+  els.restoreBtn.addEventListener('click', triggerRestore);
+
+  for (const input of [els.restoreVolumeInput, els.restoreSecondsInput]) {
+    input.addEventListener('change', commitRestoreInputs);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        triggerRestore();
+      }
+    });
+  }
 
   for (const button of els.stepButtons) {
     button.addEventListener('click', () => {
@@ -730,6 +899,7 @@ function bindEvents() {
 
 function init() {
   bindEvents();
+  syncRestoreInputs();
   render();
   void boot();
 }
