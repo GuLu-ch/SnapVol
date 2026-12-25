@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AudioUnavailableError } from './audio/errors.js';
 import { createBackend, resolveBackendName } from './audio/index.js';
+import { MAX_RESTORE_SECONDS } from './audio/util.js';
 import { AudioWorker } from './audio/worker.js';
 import {
   createAuth,
@@ -63,6 +64,8 @@ const API_METHODS = new Map([
   ['/api/state', ['GET']],
   ['/api/volume', ['PUT']],
   ['/api/volume/step', ['POST']],
+  ['/api/volume/restore', ['POST']],
+  ['/api/volume/restore/cancel', ['POST']],
   ['/api/mute', ['POST']],
   ['/api/events', ['GET']],
 ]);
@@ -78,7 +81,7 @@ export class ApiError extends Error {
 }
 
 function sendJson(res, status, payload, extraHeaders = {}) {
-  if (res.writableEnded || res.headersSent) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
@@ -95,7 +98,7 @@ function sendError(res, status, code, message, headers = {}) {
 }
 
 function sendText(res, status, text, extraHeaders = {}) {
-  if (res.writableEnded || res.headersSent) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const body = `${text}\n`;
   res.writeHead(status, {
     ...SECURITY_HEADERS,
@@ -476,6 +479,34 @@ export function createSnapVolServer(config = {}, options = {}) {
         throw new ApiError(400, 'invalid_request', 'delta 必须是 -100 到 100 之间的非零整数。');
       }
       sendJson(res, 200, await worker.stepVolume(body.delta));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/volume/restore') {
+      requireAuth(req);
+      const body = await readJsonBody(req);
+      if (!Number.isInteger(body.volume) || body.volume < 0 || body.volume > 100) {
+        throw new ApiError(400, 'invalid_request', 'volume 必须是 0 到 100 的整数。');
+      }
+      if (
+        typeof body.seconds !== 'number' ||
+        !Number.isFinite(body.seconds) ||
+        body.seconds < 0 ||
+        body.seconds > MAX_RESTORE_SECONDS
+      ) {
+        throw new ApiError(
+          400,
+          'invalid_request',
+          `seconds 必须是 0 到 ${MAX_RESTORE_SECONDS} 之间的数字。`,
+        );
+      }
+      sendJson(res, 200, await worker.restoreVolume(body.volume, body.seconds));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/volume/restore/cancel') {
+      requireAuth(req);
+      sendJson(res, 200, { cancelled: worker.cancelRestore() });
       return;
     }
 

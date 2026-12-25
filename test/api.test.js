@@ -312,6 +312,161 @@ test('write endpoints require the CSRF header and routing errors are JSON', asyn
   assert.doesNotMatch(traversal.text, /"name":\s*"snapvol"/);
 });
 
+test('restore endpoint validates input and supports immediate restore', async (t) => {
+  const { base } = await startApp(t);
+  await api(base, '/api/volume', { method: 'PUT', body: { volume: 30 } });
+  await api(base, '/api/mute', { method: 'POST', body: { muted: true } });
+
+  const restored = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 45, seconds: 0 },
+  });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.json.volume, 45);
+  assert.equal(restored.json.muted, false);
+
+  // seconds = 60 is accepted; a no-op target returns immediately.
+  const upperBound = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 45, seconds: 60 },
+  });
+  assert.equal(upperBound.status, 200);
+  assert.equal(upperBound.json.volume, 45);
+
+  const invalidBodies = [
+    {},
+    { volume: 101, seconds: 1 },
+    { volume: -1, seconds: 1 },
+    { volume: 42.5, seconds: 1 },
+    { volume: '42', seconds: 1 },
+    { volume: 42 },
+    { volume: 42, seconds: -0.1 },
+    { volume: 42, seconds: 60.1 },
+    { volume: 42, seconds: '3' },
+    { volume: 42, seconds: true },
+    { volume: 42, seconds: null },
+  ];
+  for (const body of invalidBodies) {
+    const result = await api(base, '/api/volume/restore', { method: 'POST', body });
+    assert.equal(result.status, 400, JSON.stringify(body));
+    assert.equal(result.json.error.code, 'invalid_request');
+  }
+
+  const badVolume = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 200, seconds: 1 },
+  });
+  assert.match(badVolume.json.error.message, /volume/);
+  const badSeconds = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 50, seconds: 61 },
+  });
+  assert.match(badSeconds.json.error.message, /seconds/);
+
+  const withoutCsrf = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 50, seconds: 0 },
+    csrf: false,
+  });
+  assert.equal(withoutCsrf.status, 403);
+
+  const wrongMethod = await api(base, '/api/volume/restore');
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'POST');
+
+  const cancelIdle = await api(base, '/api/volume/restore/cancel', {
+    method: 'POST',
+    body: {},
+  });
+  assert.equal(cancelIdle.status, 200);
+  assert.deepEqual(cancelIdle.json, { cancelled: false });
+
+  // Immediate restore to 0 keeps the mute flag.
+  await api(base, '/api/mute', { method: 'POST', body: { muted: true } });
+  const zero = await api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 0, seconds: 0 },
+  });
+  assert.equal(zero.json.volume, 0);
+  assert.equal(zero.json.muted, true);
+});
+
+test('restore endpoint fades over SSE and can be cancelled', async (t) => {
+  const { base } = await startApp(t);
+  await api(base, '/api/volume', { method: 'PUT', body: { volume: 0 } });
+
+  const sse = await openSse(base);
+  t.after(() => sse.close());
+  const initial = await sse.waitForEvent((event) => event.event === 'state');
+  assert.equal(initial.data.volume, 0);
+
+  const fadeStarted = Date.now();
+  const fadeResponse = api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 40, seconds: 0.25 },
+  });
+  const intermediate = await sse.waitForEvent(
+    (event) => event.event === 'state' && event.data.volume > 0 && event.data.volume < 40,
+  );
+  assert.ok(intermediate.data.volume > 0 && intermediate.data.volume < 40);
+
+  const fade = await fadeResponse;
+  assert.equal(fade.status, 200);
+  assert.equal(fade.json.volume, 40);
+  assert.equal(fade.json.muted, false);
+  assert.ok(Date.now() - fadeStarted >= 150, 'fade finished earlier than requested');
+
+  const finalEvent = await sse.waitForEvent(
+    (event) => event.event === 'state' && event.data.volume === 40,
+  );
+  assert.equal(finalEvent.data.revision, fade.json.revision);
+
+  // Cancellation: start a 5s fade, then cancel once it has begun.
+  await api(base, '/api/volume', { method: 'PUT', body: { volume: 0 } });
+  const zeroEvent = await sse.waitForEvent(
+    (event) =>
+      event.event === 'state' &&
+      event.data.volume === 0 &&
+      event.data.revision > finalEvent.data.revision,
+  );
+
+  const longFade = api(base, '/api/volume/restore', {
+    method: 'POST',
+    body: { volume: 100, seconds: 5 },
+  });
+  await sse.waitForEvent(
+    (event) =>
+      event.event === 'state' &&
+      event.data.revision > zeroEvent.data.revision &&
+      event.data.volume >= 2 &&
+      event.data.volume < 100,
+  );
+
+  const cancelStarted = Date.now();
+  const cancel = await api(base, '/api/volume/restore/cancel', {
+    method: 'POST',
+    body: {},
+  });
+  assert.equal(cancel.status, 200);
+  assert.deepEqual(cancel.json, { cancelled: true });
+
+  const interrupted = await longFade;
+  assert.equal(interrupted.status, 200);
+  assert.ok(interrupted.json.volume >= 2 && interrupted.json.volume < 100);
+  assert.ok(Date.now() - cancelStarted < 1500, 'cancel did not stop the fade promptly');
+
+  const stoppedAt = interrupted.json.volume;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const state = await api(base, '/api/state');
+  assert.equal(state.json.volume, stoppedAt);
+
+  const cancelAgain = await api(base, '/api/volume/restore/cancel', {
+    method: 'POST',
+    body: {},
+  });
+  assert.deepEqual(cancelAgain.json, { cancelled: false });
+});
+
 // ------------------------------------------------------------ auth & sessions
 
 
@@ -332,6 +487,8 @@ test('password login, protected endpoints, logout and cookie tampering', async (
     ['GET', '/api/state', undefined],
     ['PUT', '/api/volume', { volume: 10 }],
     ['POST', '/api/volume/step', { delta: 1 }],
+    ['POST', '/api/volume/restore', { volume: 50, seconds: 0 }],
+    ['POST', '/api/volume/restore/cancel', {}],
     ['POST', '/api/mute', { muted: true }],
     ['GET', '/api/events', undefined],
   ]) {
