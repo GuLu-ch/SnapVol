@@ -16,7 +16,8 @@
     "start": "node bin/snapvol.js",
     "demo": "node bin/snapvol.js --demo",
     "test": "node --test",
-    "test:watch": "node --test --watch"
+    "test:watch": "node --test --watch",
+    "test:e2e": "node scripts/e2e.mjs"
   },
   "engines": {
     "node": ">=20"
@@ -38,5 +39,8 @@
   "homepage": "https://github.com/GuLu-ch/SnapVol#readme",
   "bugs": {
     "url": "https://github.com/GuLu-ch/SnapVol/issues"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
   }
 }
