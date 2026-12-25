@@ -1,6 +1,6 @@
 # SnapVol 项目规划
 
-> 状态：v0.1.0 规划稿（Node.js 方案） · 2026-12-25
+> 状态：v0.1.0 已实现（Node.js 方案） · 2026-12-25
 
 ## 1. 目标
 
@@ -117,7 +117,7 @@ Node.js HTTP 服务（bin/snapvol.js → src/server.js）
 ## 5. 安全设计
 
 - **可选密码**：未设置密码时零门槛，适合可信局域网；设置 `SNAPVOL_PASSWORD` 或 `--password` 后，所有控制接口均需登录。
-- **会话 Cookie**：HMAC-SHA256 签名的无状态会话（`snapvol_session`），`HttpOnly`、`SameSite=Lax`、`Path=/`，默认 30 天有效；负载包含密码指纹，修改密码后旧会话自动失效。签名密钥来自 `SNAPVOL_SECRET_KEY`，否则持久化到 `~/.snapvol/secret_key`。
+- **会话 Cookie**：会话保存在服务端内存中，Cookie 仅携带随机会话 ID 与其签名（`snapvol_session`），并设置 `HttpOnly`、`SameSite=Lax`、`Path=/`，默认 30 天有效。退出登录或修改密码会立即使旧会话失效；服务重启后需重新登录。签名密钥来自 `SNAPVOL_SECRET_KEY`，否则持久化到 `~/.snapvol/secret_key`。
 - **登录限流**：同一 IP 在 60 秒内连续失败 5 次后暂时锁定，返回 429 与 `Retry-After`。
 - **CSRF 防护**：写接口要求自定义请求头，配合 SameSite Cookie 与不启用 CORS，阻止跨站请求伪造。
 - **安全响应头**：CSP（仅允许同源脚本/样式/连接）、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`。
@@ -170,9 +170,11 @@ SnapVol/
 │   ├── helpers/windows-audio.ps1  # Windows Core Audio 辅助进程（纯 ASCII）
 │   └── static/                 # index.html / app.css / app.js / 图标
 ├── test/                       # node:test 单元与集成测试
+├── scripts/e2e.mjs             # 浏览器端到端检查（playwright-core + 本机 Chrome/Edge）
 ├── docs/                       # 规划、API 文档、截图
 ├── .github/workflows/          # CI
-├── package.json                # 零运行时依赖
+├── package.json                # 零运行时依赖（仅 playwright-core 开发依赖）
+├── package-lock.json
 └── README.md
 ```
 
@@ -185,7 +187,7 @@ SnapVol/
 | 2 | 音频后端（含 Windows PowerShell 辅助进程）、AudioWorker、测试 | `feat: add audio backends and worker in Node.js` |
 | 3 | HTTP API、鉴权、限流、SSE 与测试 | `feat: add HTTP API, authentication and SSE` |
 | 4 | 手机优先界面、图标、manifest | `feat: add mobile-first web interface` |
-| 5 | 端到端浏览器验证与截图 | `test: add browser end-to-end checks` |
+| 5 | 端到端浏览器验证与截图 | `test: add browser end-to-end checks and screenshots` |
 | 6 | 完整 README、API 文档、截图资源 | `docs: write README and API reference` |
 | 7 | GitHub Actions CI | `ci: add test workflow` |
 
@@ -194,9 +196,10 @@ SnapVol/
 ## 10. 测试策略
 
 - **单元测试**：Worker 状态转换、步进边界、自动取消静音、外部变化轮询、并发步进、初始化失败重试；Linux/macOS 后端注入 fake 命令执行器校验参数与输出解析；Windows 后端注入 fake 子进程校验协议、错误映射与自动重启。
-- **真实音频冒烟测试**：在本机 Windows 上通过辅助进程读取 → 设置 → 静音 → 恢复原值，确认 Core Audio 链路正常。
+- **真实音频冒烟测试**：在本机 Windows 上通过辅助进程读取 → 设置 → 静音 → 恢复原值，确认 Core Audio 链路正常（默认跳过，设置 `SNAPVOL_TEST_REAL_AUDIO=1` 后运行）。
 - **API 测试**：无密码/有密码流程、错误密码与限流、CSRF 头校验、参数校验、全部状态接口、SSE 初始事件与更新事件、登出后失效。
-- **浏览器端到端**：启动真实服务（Windows 真实音频 + demo 模式），用 Playwright 在手机与桌面视口操作滑块、按钮、静音、登录流程，检查控制台错误并截图。
+- **静态资源测试**：CSP 与安全头、无内联脚本/外链、DOM ID 与脚本一致性、manifest/图标、路径穿越防护。
+- **浏览器端到端**：`npm run test:e2e` 启动 demo 服务，用 `playwright-core` 驱动本机 Chrome/Edge/Chromium，在真实 CSP 下覆盖手机/桌面视口、滑块、按钮、静音、多页面实时同步、轮询降级、登录/退出与键盘快捷键；另在本机 Windows 真实音频后端上人工验证并截图。
 
 ## 11. 后续路线（v0.1.0 之后）
 
