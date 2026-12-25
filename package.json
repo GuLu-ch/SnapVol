@@ -1,0 +1,42 @@
+{
+  "name": "snapvol",
+  "version": "0.1.0",
+  "description": "Control your computer's volume from any browser on your LAN.",
+  "type": "module",
+  "bin": {
+    "snapvol": "bin/snapvol.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node bin/snapvol.js",
+    "demo": "node bin/snapvol.js --demo",
+    "test": "node --test",
+    "test:watch": "node --test --watch"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "volume",
+    "audio",
+    "remote-control",
+    "lan",
+    "windows",
+    "home-automation"
+  ],
+  "author": "GuLu-ch",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GuLu-ch/SnapVol.git"
+  },
+  "homepage": "https://github.com/GuLu-ch/SnapVol#readme",
+  "bugs": {
+    "url": "https://github.com/GuLu-ch/SnapVol/issues"
+  }
+}
