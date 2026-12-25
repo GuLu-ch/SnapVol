@@ -1,6 +1,6 @@
 # SnapVol 项目规划
 
-> 状态：v0.1.0 规划稿 · 2026-12-25
+> 状态：v0.1.0 规划稿（Node.js 方案） · 2026-12-25
 
 ## 1. 目标
 
@@ -18,23 +18,40 @@ SnapVol 是一个轻量、开箱即用的网页端系统音量控制器：在电
 
 - 不做用户体系、多租户、权限分组
 - 不做单应用音量混合器、音频路由、均衡器
-- 不修改 Windows 默认输出设备（仅控制当前默认输出设备）
+- 不修改系统默认输出设备（仅控制当前默认输出设备）
 - 不内置 TLS 证书管理；公网访问交给反向代理或组网工具
 
 ## 2. 技术选型
 
 | 层 | 选型 | 理由 |
 | --- | --- | --- |
-| 后端语言 | Python 3.10+ | 音频控制生态成熟，跨平台，依赖少 |
-| Web 框架 | Flask 3 | 轻量、稳定、单文件即可组织 API |
-| WSGI 服务器 | Waitress | 纯 Python、跨平台、多线程，适合长期运行 |
-| Windows 音频 | pycaw + comtypes | 直接调用 Core Audio，读取/设置主音量与静音 |
-| Linux 音频 | `pactl` | PulseAudio / PipeWire 通用，免 Python 原生依赖 |
+| 运行时 | Node.js ≥ 20（ESM） | 跨平台、单运行时即可运行，目录拷贝即迁移 |
+| HTTP 服务 | Node 内置 `http` | 无需 Express 等框架，零运行时依赖 |
+| 实时同步 | Server-Sent Events（SSE） | 单向状态推送，原生 `EventSource` 自动重连，实现简单 |
+| Windows 音频 | 常驻 PowerShell 辅助进程 + 内存 C# COM 互操作 | 直接调用 Core Audio `IAudioEndpointVolume`；无需原生 Node 插件、无需编译器、无 node-gyp |
+| Linux 音频 | `pactl` | PulseAudio / PipeWire 通用，免额外依赖 |
 | macOS 音频 | `osascript` | 系统自带，免额外依赖 |
 | 前端 | 原生 HTML / CSS / JavaScript | 零构建、零外部 CDN，离线可用，加载快 |
-| 测试 | pytest + Flask test client | 覆盖后端、鉴权、API 与并发逻辑 |
+| 测试 | Node 内置 `node:test` | 零测试依赖，`npm test` 即用 |
 
-选择 Flask 而不是 FastAPI 的原因：本项目 API 很小，不需要异步框架和自动文档；Flask 同步模型配合独立音频工作线程更简单、依赖更少。选择原生前端而不是 React/Vue：整个界面只有一个页面，原生方案没有构建链，部署负担最小。
+**核心决策：运行时零 npm 依赖。** 整个项目克隆后只要有 Node.js 就能直接启动，不需要 `npm install`，不存在原生模块编译失败的问题；迁移到另一台电脑只需复制项目目录并运行 `node bin/snapvol.js`（或全局安装后运行 `snapvol`）。
+
+### 为什么 Windows 使用 PowerShell 辅助进程
+
+Windows 没有内置的命令行音量工具，而 Node 无法直接调用 Core Audio COM 接口。常见 npm 原生方案（`loudness`、`win-audio` 等）要么每次调用启动外部 exe、要么需要 `node-gyp` 与 Visual Studio 构建工具，迁移成本高。
+
+SnapVol 的做法：Node 启动一个常驻的 `powershell.exe` 子进程，加载 `src/helpers/windows-audio.ps1`。脚本通过 `Add-Type` 在内存中编译一小段 C# COM 互操作代码，直接访问默认输出设备的 `IAudioEndpointVolume`。Node 与辅助进程之间使用按行分隔的 JSON 协议通信：
+
+```text
+Node → PowerShell:  12 setVolume 42
+PowerShell → Node:  {"id":12,"ok":true,"data":{"volume":42,"muted":false,"device":"扬声器 (Realtek(R) Audio)"}}
+```
+
+- 启动时一次性编译，后续命令毫秒级响应
+- 强制 UTF-8 输入输出，正确传递中文设备名
+- 辅助进程异常退出时，下一次调用会自动重启
+- 所有代码开源可见，不需要分发黑盒二进制文件
+- 纯 ASCII 脚本，兼容 Windows PowerShell 5.1（不依赖文件编码或 PowerShell 7）
 
 ## 3. 总体架构
 
@@ -42,32 +59,32 @@ SnapVol 是一个轻量、开箱即用的网页端系统音量控制器：在电
 手机 / 电脑浏览器
    │  HTTP(S) + SSE（Cookie 会话、CSRF 头）
    ▼
-Flask 应用
+Node.js HTTP 服务（bin/snapvol.js → src/server.js）
    ├── 静态资源（手机优先的单页界面）
    ├── /api/* 路由、参数校验、鉴权、登录限流
    └── SSE 事件流 /api/events
-          │  命令队列（线程安全）
+          │  串行命令队列（Promise 链）
           ▼
-   AudioWorker 独立线程
-   ├── 持有音频后端（COM 在线程内初始化）
-   ├── 串行执行：读取 / 设置音量 / 步进 / 静音
-   ├── 每 0.4s 轮询真实状态，检测外部改动
-   └── 状态变化时带 revision 广播给所有订阅者
+   AudioWorker（src/audio/worker.js）
+   ├── 独占音频后端，串行执行读取 / 设置音量 / 步进 / 静音
+   ├── 每 400ms 轮询真实状态，检测外部改动
+   ├── 状态变化时递增 revision 并广播给所有订阅者
+   └── 初始化失败自动重试，恢复后推送最新状态
           │
           ▼
    平台后端：WindowsBackend / LinuxBackend / MacOSBackend / DemoBackend
 ```
 
-### 为什么需要独立的 AudioWorker 线程
+### 为什么需要 AudioWorker
 
-1. **Windows COM 线程模型**：comtypes/pycaw 要求每个使用 COM 的线程单独初始化。所有音频访问集中在同一个线程，避免在 Flask 请求线程中反复初始化，也避免跨线程调用 COM 对象。
-2. **串行化写入**：多个手机同时点“+1”时，步进操作必须基于最新音量原子执行，不能各自读到旧值再覆盖。
-3. **统一轮询与广播**：一个线程轮询系统音量，既能发现用户在电脑上按音量键造成的变化，也能通过 SSE 推送给所有客户端。
-4. **优雅降级**：服务启动时即使没有可用音频设备，Web 服务仍可启动；工作线程会定期重试初始化，恢复后自动推送最新状态。
+1. **串行化写入**：多个手机同时点“+1”时，步进操作必须基于最新音量依次执行，不能各自读到旧值再覆盖。Worker 用 Promise 链保证同一时刻只有一个音频命令在运行。
+2. **统一轮询与广播**：一个定时器轮询系统音量，既能发现用户在电脑上按音量键造成的变化，也能通过 SSE 推送给所有客户端。
+3. **优雅降级**：服务启动时即使没有可用音频设备，Web 服务仍可启动；Worker 定期重试初始化，恢复后自动推送最新状态。
+4. **隔离平台差异**：路由层只与 Worker 交互，Windows / Linux / macOS / Demo 后端都实现相同的异步接口。
 
 ### 状态模型
 
-- 音频后端只负责最小原语：`get_state()`、`set_volume(int)`、`set_muted(bool)`。
+- 音频后端只负责最小原语：`getState()`、`setVolume(int)`、`setMuted(bool)`。
 - Worker 维护权威快照：`volume`（0–100 整数）、`muted`、`device`、`backend`、`revision`（单调递增）、`updated_at`。
 - 每次命令执行后 Worker 重新读取真实状态；只有状态发生变化时才递增 `revision` 并广播。
 - 音量操作语义（与系统音量键一致）：
@@ -100,7 +117,7 @@ Flask 应用
 ## 5. 安全设计
 
 - **可选密码**：未设置密码时零门槛，适合可信局域网；设置 `SNAPVOL_PASSWORD` 或 `--password` 后，所有控制接口均需登录。
-- **会话 Cookie**：Flask 签名会话，`HttpOnly`、`SameSite=Lax`，默认 30 天有效；会话中保存密码指纹，修改密码后旧会话自动失效。签名密钥来自 `SNAPVOL_SECRET_KEY`，否则持久化到 `~/.snapvol/secret_key`。
+- **会话 Cookie**：HMAC-SHA256 签名的无状态会话（`snapvol_session`），`HttpOnly`、`SameSite=Lax`、`Path=/`，默认 30 天有效；负载包含密码指纹，修改密码后旧会话自动失效。签名密钥来自 `SNAPVOL_SECRET_KEY`，否则持久化到 `~/.snapvol/secret_key`。
 - **登录限流**：同一 IP 在 60 秒内连续失败 5 次后暂时锁定，返回 429 与 `Retry-After`。
 - **CSRF 防护**：写接口要求自定义请求头，配合 SameSite Cookie 与不启用 CORS，阻止跨站请求伪造。
 - **安全响应头**：CSP（仅允许同源脚本/样式/连接）、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`。
@@ -120,7 +137,8 @@ Flask 应用
 ## 7. 配置与运行
 
 ```text
-python -m snapvol [--host 0.0.0.0] [--port 8080] [--password 密码] [--demo]
+node bin/snapvol.js [--host 0.0.0.0] [--port 8080] [--password 密码] [--demo]
+# 或 npm start / npm run demo / npx snapvol
 ```
 
 | 配置 | CLI | 环境变量 | 默认值 |
@@ -139,20 +157,22 @@ python -m snapvol [--host 0.0.0.0] [--port 8080] [--password 密码] [--demo]
 
 ```text
 SnapVol/
-├── snapvol/
-│   ├── __init__.py / __main__.py
-│   ├── app.py            # Flask 应用与 API 路由
-│   ├── auth.py           # 可选密码、会话、登录限流
-│   ├── cli.py            # 命令行入口与启动横幅
-│   ├── config.py         # 配置加载
-│   ├── worker.py         # AudioWorker 音频线程与发布订阅
-│   ├── backends/         # windows / linux / macos / demo
-│   └── static/           # index.html / app.css / app.js / 图标
-├── tests/                # 单元与集成测试
-├── docs/                 # 规划、API 文档、截图
-├── .github/workflows/    # CI
-├── pyproject.toml
-├── requirements.txt
+├── bin/snapvol.js              # CLI 入口（shebang，可 npm link / 全局安装）
+├── src/
+│   ├── server.js               # createServer：路由、静态资源、SSE
+│   ├── config.js               # 参数与环境变量解析
+│   ├── auth.js                 # 会话签名、登录限流
+│   ├── audio/
+│   │   ├── index.js            # 平台后端选择
+│   │   ├── worker.js           # AudioWorker：串行队列、轮询、订阅
+│   │   ├── errors.js
+│   │   ├── demo.js / windows.js / linux.js / macos.js
+│   ├── helpers/windows-audio.ps1  # Windows Core Audio 辅助进程（纯 ASCII）
+│   └── static/                 # index.html / app.css / app.js / 图标
+├── test/                       # node:test 单元与集成测试
+├── docs/                       # 规划、API 文档、截图
+├── .github/workflows/          # CI
+├── package.json                # 零运行时依赖
 └── README.md
 ```
 
@@ -161,9 +181,9 @@ SnapVol/
 | 阶段 | 内容 | 提交信息（约定式提交） |
 | --- | --- | --- |
 | 0 | 仓库初始化、LICENSE、.gitignore | `chore: initialize SnapVol repository` |
-| 1 | 本规划文档 | `docs: add project plan and architecture` |
-| 2 | 后端抽象、四个音频后端、AudioWorker、打包配置与单元测试 | `feat: add cross-platform volume backends and audio worker` |
-| 3 | Flask API、鉴权、限流、SSE 与 API 测试 | `feat: add HTTP API, authentication and SSE` |
+| 1 | 规划文档（已按 Node.js 方案修订） | `docs: revise project plan for Node.js runtime` |
+| 2 | 音频后端（含 Windows PowerShell 辅助进程）、AudioWorker、测试 | `feat: add audio backends and worker in Node.js` |
+| 3 | HTTP API、鉴权、限流、SSE 与测试 | `feat: add HTTP API, authentication and SSE` |
 | 4 | 手机优先界面、图标、manifest | `feat: add mobile-first web interface` |
 | 5 | 端到端浏览器验证与截图 | `test: add browser end-to-end checks` |
 | 6 | 完整 README、API 文档、截图资源 | `docs: write README and API reference` |
@@ -173,9 +193,9 @@ SnapVol/
 
 ## 10. 测试策略
 
-- **单元测试**：Worker 状态转换、步进边界、自动取消静音、外部变化轮询、并发步进、初始化失败重试；Linux/macOS 后端通过 mock `subprocess.run` 校验命令与解析。
+- **单元测试**：Worker 状态转换、步进边界、自动取消静音、外部变化轮询、并发步进、初始化失败重试；Linux/macOS 后端注入 fake 命令执行器校验参数与输出解析；Windows 后端注入 fake 子进程校验协议、错误映射与自动重启。
+- **真实音频冒烟测试**：在本机 Windows 上通过辅助进程读取 → 设置 → 静音 → 恢复原值，确认 Core Audio 链路正常。
 - **API 测试**：无密码/有密码流程、错误密码与限流、CSRF 头校验、参数校验、全部状态接口、SSE 初始事件与更新事件、登出后失效。
-- **真实音频冒烟测试**：在 Windows 上对真实默认输出设备执行读取 → 设置 → 静音 → 恢复原值，确认 pycaw 链路正常。
 - **浏览器端到端**：启动真实服务（Windows 真实音频 + demo 模式），用 Playwright 在手机与桌面视口操作滑块、按钮、静音、登录流程，检查控制台错误并截图。
 
 ## 11. 后续路线（v0.1.0 之后）

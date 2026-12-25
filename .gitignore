@@ -1,20 +1,14 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-.pytest_cache/
-.coverage
-htmlcov/
-build/
-dist/
+# Dependencies (SnapVol has zero runtime dependencies, kept for dev tooling)
+node_modules/
 
 # SnapVol local state
 .env
 .snapvol/
-instance/
 *.log
+
+# Test & coverage output
+coverage/
+.nyc_output/
 
 # Editors & OS
 .vscode/
