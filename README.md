@@ -52,6 +52,7 @@
 - 🎚️ **精确控制**：拖动滑块设置 0–100 的任意整数音量
 - ➕➖ **步进调节**：`1` / `5` / `10` 三档步进，记住上次选择；连续快速点击按顺序执行，不丢更新
 - 🔇 **一键静音**：独立静音按钮与醒目的静音状态；静音时向上调音量会自动取消静音
+- ⏱️ **一键恢复**：自定义目标音量（0–100）和过渡秒数（0–60 秒，0 表示立即），点击后平滑渐变到目标音量；静音时从 0 渐入并自动取消静音，过渡中操作任意控件会立即停止渐变
 - 🖥️ **当前输出设备**：显示默认输出设备名称（如 `扬声器 (Realtek(R) Audio)`）
 - 🔄 **多端实时同步**：基于 SSE，多个手机/电脑页面与电脑本机音量键的改动都会实时同步；SSE 不可用时自动降级为轮询
 - 🔐 **可选密码保护**：登录会话、失败限流、退出即吊销、修改密码后旧会话失效
@@ -150,6 +151,8 @@ SNAPVOL_PASSWORD="my-secret-password" node bin/snapvol.js
 | 点击 `−` / `+` | 按当前步进减小 / 增大音量，到达 0 或 100 自动停止 |
 | 点击 `步进 1 / 5 / 10` | 切换步进值，保存在浏览器 `localStorage` |
 | 点击中间圆形按钮 | 静音 / 取消静音；静音时圆环、读数与滑块变为灰色，按钮变为红色 |
+| 设置“一键恢复”并点击 `恢复` | 在左侧输入目标音量（0–100）与过渡秒数（0–60，支持 0.5 秒小数；0 为立即），点击 `恢复` 后平滑渐变到目标音量；设置保存在 `localStorage`；过渡中按钮显示 `恢复中` |
+| 过渡中操作其他控件 | 点击 `−` / `+`、拖动滑块、静音或退出登录会立即停止渐变，并执行新的操作 |
 | 键盘 `↑` / `→` | 增加一个步进（焦点在滑块上时使用原生方向键行为） |
 | 键盘 `↓` / `←` | 减少一个步进 |
 | 键盘 `M` | 切换静音 |
@@ -160,6 +163,7 @@ SNAPVOL_PASSWORD="my-secret-password" node bin/snapvol.js
 
 - 将音量设为大于 0 的值，或向上步进且结果大于 0 时，**自动取消静音**。
 - 降低音量或把音量设为 0 时，保持原来的静音状态。
+- **一键恢复**：目标大于 0 时自动取消静音；若当前已静音，则从 0 开始渐入到目标音量（避免先跳到旧音量）；目标为 0 时保持原静音状态并渐弱到 0；过渡时长为 0 秒时等同于立即设置。
 - 在电脑本机上按键盘音量键、使用系统音量合成器或切换默认输出设备，网页会在约 0.4 秒内同步。
 
 ## 配置项
@@ -238,7 +242,7 @@ Node.js HTTP 服务（src/server.js，无 Web 框架）
           │  串行 Promise 队列
           ▼
    AudioWorker（src/audio/worker.js）
-   ├── 独占音频后端，串行执行读取 / 设置 / 步进 / 静音
+   ├── 独占音频后端，串行执行读取 / 设置 / 步进 / 静音 / 恢复渐变
    ├── 每 400ms 轮询真实状态，检测外部改动
    ├── 状态变化时递增 revision 并广播给所有 SSE 订阅者
    └── 初始化失败自动重试，恢复后推送最新状态
@@ -333,6 +337,8 @@ SnapVol 本身只提供 HTTP。**不要把没有 TLS 的 SnapVol 直接暴露在
 | `GET` | `/api/state` | 是 | 读取当前权威状态 |
 | `PUT` | `/api/volume` | 是 | 精确设置音量 `{ "volume": 0..100 }` |
 | `POST` | `/api/volume/step` | 是 | 相对步进 `{ "delta": -100..100, 非 0 }` |
+| `POST` | `/api/volume/restore` | 是 | 平滑恢复 `{ "volume": 0..100, "seconds": 0..60 }`，返回最终状态 |
+| `POST` | `/api/volume/restore/cancel` | 是 | 立即停止正在进行的恢复渐变，返回 `{ "cancelled": boolean }` |
 | `POST` | `/api/mute` | 是 | 设置静音 `{ "muted": true / false }` |
 | `GET` | `/api/events` | 是 | SSE：`state` 状态事件、`unavailable` 音频不可用事件 |
 
@@ -347,6 +353,12 @@ curl -X PUT http://localhost:8080/api/volume \
   -H "Content-Type: application/json" \
   -H "X-SnapVol-Request: 1" \
   -d '{"volume":37}'
+
+# 3 秒平滑恢复到 50%
+curl -X POST http://localhost:8080/api/volume/restore \
+  -H "Content-Type: application/json" \
+  -H "X-SnapVol-Request: 1" \
+  -d '{"volume":50,"seconds":3}'
 
 # 订阅实时事件（-N 关闭缓冲）
 curl -N http://localhost:8080/api/events
@@ -412,9 +424,9 @@ npm run test:watch  # 监听文件变化
 
 测试覆盖：
 
-- **`test/audio-worker.test.js`**：初始读取、步进边界、自动取消静音、并发步进串行化、外部变化轮询、初始化失败重试、超时与停止
+- **`test/audio-worker.test.js`**：初始读取、步进边界、自动取消静音、并发步进串行化、平滑恢复（渐强 / 静音渐入 / 渐弱到 0）、过渡取消与打断、过渡期间快速读取、外部变化轮询、初始化失败重试、超时与停止
 - **`test/audio-backends.test.js`**：Demo 后端、Linux `pactl` 解析与回退、macOS `osascript` 解析、Windows 行协议/错误映射/崩溃重启/超时恢复
-- **`test/api.test.js`**：全部接口、参数校验、CSRF、安全响应头、密码登录/退出、登录限流、代理 IP、SSE 初始/更新/不可用/恢复/关闭
+- **`test/api.test.js`**：全部接口（含恢复与取消）、参数校验、CSRF、安全响应头、密码登录/退出、登录限流、代理 IP、SSE 初始/更新/过渡中间状态/不可用/恢复/关闭
 - **`test/auth.test.js`**：Cookie 签名与篡改、会话过期、Secure 属性、吊销、限流窗口、密钥持久化
 - **`test/config.test.js`**：CLI 参数、环境变量优先级、访问地址生成、启动横幅、CLI 错误码
 - **`test/static.test.js`**：页面结构、DOM ID 与脚本一致性、无外部依赖、CSP 与缓存头、manifest/图标、路径穿越防护
@@ -440,7 +452,7 @@ npm run test:e2e   # 使用自动检测到的浏览器
 # Windows PowerShell: $env:SNAPVOL_E2E_BROWSER = "C:\Program Files\Google\Chrome\Application\chrome.exe"; npm run test:e2e
 ```
 
-端到端检查在真实 CSP 下覆盖：手机/小屏/桌面视口、加减按钮与步进持久化、滑块合并、静音与自动取消静音、快速连点队列、多页面 SSE 同步、外部 API 改动同步、键盘快捷键、SSE 被阻断后的轮询降级、密码登录/错误提示/会话保持/退出登录，以及无控制台错误与 CSP 违规。
+端到端检查在真实 CSP 下覆盖：手机/小屏/桌面视口、加减按钮与步进持久化、滑块合并、静音与自动取消静音、一键恢复（默认设置、自定义目标与秒数、平滑过渡、静音渐入、输入夹紧、过渡中取消）、快速连点队列、多页面 SSE 同步、外部 API 改动同步、键盘快捷键、刷新后恢复设置、SSE 被阻断后的轮询降级、密码登录/错误提示/会话保持/退出登录，以及无控制台错误与 CSP 违规。
 
 ### 本地开发小贴士
 
@@ -467,6 +479,9 @@ SnapVol 需要系统自带的 Windows PowerShell 5.1 与可用的默认播放设
 
 **为什么静音状态下点“+”或拖动滑块后声音恢复了？**
 这是有意设计：把音量调大视为希望听到声音，因此自动取消静音；把音量调小或设为 0 则保持静音。此行为与系统音量键一致。
+
+**“一键恢复”的秒数是什么意思？**
+表示从当前音量平滑过渡到目标音量的时长（0–60 秒，支持 `0.5` 这样的小数）；`0` 表示立即切换。过渡期间音量会逐级变化并同步到所有页面；点击 `−` / `+`、拖动滑块、静音或调用取消接口都会立刻停止渐变并执行新的操作。静音状态下恢复到大于 0 的目标时会从 0 开始渐入并自动取消静音。目标音量和秒数会保存在浏览器 `localStorage` 中，下次打开页面继续使用。
 
 **为什么重启服务后要重新登录？**
 会话保存在服务端内存中，重启即全部失效，避免旧 Cookie 长期有效。密码本身通过命令行或环境变量提供，不受重启影响。
@@ -514,7 +529,7 @@ node bin/snapvol.js --password "..." # enable password protection
 
 - **Windows 10/11**: fully supported via a persistent PowerShell helper that talks to Core Audio `IAudioEndpointVolume` through in-memory C# COM interop. Only Node.js and the built-in PowerShell are required.
 - **Linux** (`pactl`) and **macOS** (`osascript`): implemented and unit-tested with mocked command runners; treat them as experimental until verified on real desktops.
-- Features: mobile-first UI, volume slider, ±1/5/10 steps, mute, live multi-client sync over SSE (with polling fallback), optional password login with rate limiting and revocable sessions, keyboard shortcuts, PWA manifest/icons, strict CSP, and no external requests.
+- Features: mobile-first UI, volume slider, ±1/5/10 steps, mute, **one-click restore** (configurable target 0–100% and fade duration 0–60 s; fades in from 0 when muted and is cancelled immediately by any other control), live multi-client sync over SSE (with polling fallback), optional password login with rate limiting and revocable sessions, keyboard shortcuts, PWA manifest/icons, strict CSP, and no external requests.
 - For internet exposure, always put SnapVol behind HTTPS (Caddy/Nginx reverse proxy) or a private overlay network such as Tailscale/WireGuard. See the Chinese sections above for ready-to-copy configurations.
 - API reference: [`docs/API.md`](docs/API.md) · Design notes: [`docs/PLAN.md`](docs/PLAN.md) · Tests: `npm test`, `npm run test:e2e`.
 

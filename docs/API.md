@@ -54,7 +54,7 @@ SnapVol 的 Web 界面完全构建在这套 HTTP API 之上，你也可以用脚
 
 ## 2. 状态对象
 
-`/api/state`、音量接口、静音接口与 SSE `state` 事件返回同一种状态对象：
+`/api/state`、音量接口（含恢复接口）、静音接口与 SSE `state` 事件返回同一种状态对象：
 
 ```json
 {
@@ -81,8 +81,9 @@ SnapVol 的 Web 界面完全构建在这套 HTTP API 之上，你也可以用脚
 - **精确设置**：`volume` 大于 0 时会自动取消静音；`volume` 等于 0 时保持原有静音状态。
 - **相对步进**：`delta > 0` 且结果大于 0 时会自动取消静音；`delta < 0` 保持原有静音状态。
 - **边界夹紧**：步进结果自动限制在 0–100，不会报错。
+- **平滑恢复**：`seconds > 0` 时在指定秒数内逐级过渡到目标音量；目标大于 0 时自动取消静音，若当前处于静音状态则从 0 开始渐入（避免先跳到旧音量）；目标为 0 时保持原有静音状态；`seconds = 0` 等同于立即设置。过渡期间的其他写操作或取消请求会立即停止渐变，并以当时音量作为最终状态。
 - 只有状态实际变化时 `revision` 才递增；重复设置相同状态会返回原快照。
-- 所有命令由单个音频工作线程串行执行，因此并发步进不会丢失更新。
+- 所有命令由单个音频工作线程串行执行，因此并发步进不会丢失更新；过渡期间每次音量变化都会递增 `revision` 并通过 SSE 推送。
 
 ## 3. 接口
 
@@ -156,7 +157,40 @@ SnapVol 的 Web 界面完全构建在这套 HTTP API 之上，你也可以用脚
 - 成功返回 `200` 与新的状态对象；结果自动夹紧到 0–100。
 - 失败返回 `400 invalid_request`。
 
-### 3.8 `POST /api/mute`
+### 3.8 `POST /api/volume/restore`
+
+需要登录与 `X-SnapVol-Request: 1`。按设定秒数平滑恢复到目标音量（Web 界面中的“一键恢复”）。
+
+```json
+{ "volume": 50, "seconds": 3 }
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `volume` | integer | 目标音量，0–100 |
+| `seconds` | number | 过渡时长（秒），0–60，可为小数（如 `0.5`）；`0` 表示立即设置 |
+
+行为：
+
+- 请求会等待过渡结束（或被打断）后返回 `200` 与最终状态对象；最长等待时间约为 `seconds + 10` 秒。
+- 过渡期间每级音量变化都会更新 `revision` 并通过 SSE 推送 `state` 事件，因此多个客户端能同时看到音量渐变。
+- 当前未静音时从当前音量过渡到目标；当前已静音且目标大于 0 时，先从 0 静音状态取消静音再渐入到目标；目标为 0 时保持静音标记并渐弱到 0。
+- 已经处于目标音量且未静音（或目标为 0 且当前已为 0）时立即返回，不等待 `seconds`。
+- **中断**：过渡期间调用其他写接口（`PUT /api/volume`、`POST /api/volume/step`、`POST /api/mute`、新的恢复请求）或 `POST /api/volume/restore/cancel`，会立即停止渐变；本接口随即返回当时的状态对象（`200`），不会报错。
+- 过渡期间 `GET /api/state` 会立即返回最近一次发布的快照，不会阻塞等待渐变结束。
+- 参数不合法返回 `400 invalid_request`；音频不可用返回 `503 audio_unavailable`。
+
+### 3.9 `POST /api/volume/restore/cancel`
+
+需要登录与 `X-SnapVol-Request: 1`，不需要请求体。立即停止正在进行的恢复渐变。
+
+```json
+{ "cancelled": true }
+```
+
+没有正在进行的渐变时返回 `{ "cancelled": false }`。正在等待 `/api/volume/restore` 的调用方会收到中断时的状态快照。
+
+### 3.10 `POST /api/mute`
 
 需要登录与 `X-SnapVol-Request: 1`。
 
@@ -168,7 +202,7 @@ SnapVol 的 Web 界面完全构建在这套 HTTP API 之上，你也可以用脚
 - 成功返回 `200` 与新的状态对象。
 - 失败返回 `400 invalid_request`。
 
-### 3.9 `GET /api/events`（SSE）
+### 3.11 `GET /api/events`（SSE）
 
 需要登录（浏览器使用 `EventSource` 时会自动携带同源 Cookie）。响应头：
 
@@ -179,7 +213,7 @@ Connection: keep-alive
 X-Accel-Buffering: no
 ```
 
-连接建立后立即发送当前状态，之后每次状态变化（包括其他客户端操作、在电脑上按音量键等外部改动）都会推送。事件格式：
+连接建立后立即发送当前状态，之后每次状态变化（包括其他客户端操作、平滑恢复过程中的逐级音量变化，以及在电脑上按音量键等外部改动）都会推送。事件格式：
 
 ```text
 event: state
@@ -220,6 +254,22 @@ curl -X POST http://localhost:8080/api/volume/step \
   -H "Content-Type: application/json" \
   -H "X-SnapVol-Request: 1" \
   -d '{"delta":5}'
+
+# 3 秒平滑恢复到 50%（静音时会从 0 渐入并自动取消静音）
+curl -X POST http://localhost:8080/api/volume/restore \
+  -H "Content-Type: application/json" \
+  -H "X-SnapVol-Request: 1" \
+  -d '{"volume":50,"seconds":3}'
+
+# 立即恢复到 50%
+curl -X POST http://localhost:8080/api/volume/restore \
+  -H "Content-Type: application/json" \
+  -H "X-SnapVol-Request: 1" \
+  -d '{"volume":50,"seconds":0}'
+
+# 取消正在进行的恢复渐变
+curl -X POST http://localhost:8080/api/volume/restore/cancel \
+  -H "X-SnapVol-Request: 1"
 
 # 静音 / 取消静音
 curl -X POST http://localhost:8080/api/mute \
