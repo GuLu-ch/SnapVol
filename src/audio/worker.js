@@ -3,11 +3,18 @@
  */
 
 import { AudioBackendError, AudioUnavailableError } from './errors.js';
-import { clampVolume, normalizeState, statesEqual } from './util.js';
+import {
+  MAX_RESTORE_SECONDS,
+  clampVolume,
+  normalizeState,
+  statesEqual,
+} from './util.js';
 
 const DEFAULT_POLL_INTERVAL = 400;
 const DEFAULT_RETRY_INTERVAL = 2000;
 const DEFAULT_COMMAND_TIMEOUT = 10000;
+const FADE_TICK_MS = 50;
+const MAX_FADE_TICKS = 120;
 
 export class AudioWorker {
   constructor(backendFactory, options = {}) {
@@ -38,6 +45,9 @@ export class AudioWorker {
     this._stopped = false;
     this._stopPromise = null;
 
+    this._activeFade = null;
+    this._restorePending = 0;
+
     this._subscribers = new Map();
     this._nextSubscriberId = 1;
 
@@ -49,14 +59,22 @@ export class AudioWorker {
 
   // ------------------------------------------------------------- public API
 
-  /** Read fresh state from the backend and return the authoritative snapshot. */
+  /**
+   * Read fresh state from the backend and return the authoritative snapshot.
+   * While a restore fade is pending, the latest published snapshot is returned
+   * immediately so reads never block behind a multi-second fade.
+   */
   getState() {
+    if (this._restorePending > 0 && this._snapshot) {
+      return Promise.resolve({ ...this._snapshot });
+    }
     return this._enqueue(() => this._readAndPublish());
   }
 
   /** Set absolute volume (0-100). A positive level automatically unmutes. */
   setVolume(volume) {
     const target = clampVolume(volume);
+    this._cancelActiveFade();
     return this._enqueue(() => this._applyVolume(target, 'set'));
   }
 
@@ -64,13 +82,47 @@ export class AudioWorker {
   stepVolume(delta) {
     const numeric = Math.trunc(Number(delta));
     const amount = Number.isFinite(numeric) ? numeric : 0;
+    this._cancelActiveFade();
     return this._enqueue(() => this._applyVolume(amount, 'step'));
   }
 
   /** Set the mute flag explicitly. */
   setMuted(muted) {
     const value = Boolean(muted);
+    this._cancelActiveFade();
     return this._enqueue(() => this._applyMute(value));
+  }
+
+  /**
+   * Smoothly restore the volume to `volume` over `seconds` seconds.
+   *
+   * A target above 0 unmutes; if the device was muted the fade starts audibly
+   * from 0. A target of 0 keeps the current mute flag. Any later mutating
+   * command (or cancelRestore) stops the fade early and resolves this promise
+   * with the state at that moment.
+   */
+  restoreVolume(volume, seconds) {
+    const target = clampVolume(volume);
+    const numericSeconds = Number(seconds);
+    const clampedSeconds = Number.isFinite(numericSeconds)
+      ? Math.max(0, Math.min(MAX_RESTORE_SECONDS, numericSeconds))
+      : 0;
+    const durationMs = clampedSeconds * 1000;
+
+    this._cancelActiveFade();
+    this._restorePending += 1;
+    return this._enqueue(() => this._applyRestore(target, durationMs), {
+      timeoutMs: durationMs + this._commandTimeout,
+    }).finally(() => {
+      this._restorePending = Math.max(0, this._restorePending - 1);
+    });
+  }
+
+  /** Stop an active restore fade early. Returns true when a fade was active. */
+  cancelRestore() {
+    const wasActive = Boolean(this._activeFade);
+    this._cancelActiveFade();
+    return wasActive;
   }
 
   /** Most recent snapshot without touching the backend. */
@@ -102,6 +154,7 @@ export class AudioWorker {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
     }
+    this._cancelActiveFade();
     this._rejectQueued();
 
     this._stopPromise = (async () => {
@@ -133,12 +186,13 @@ export class AudioWorker {
 
   // ----------------------------------------------------------- command queue
 
-  _enqueue(task) {
+  _enqueue(task, options = {}) {
     if (this._stopped) {
       return Promise.reject(new AudioUnavailableError('音频服务已停止。'));
     }
+    const timeoutMs = options.timeoutMs ?? this._commandTimeout;
     return new Promise((resolve, reject) => {
-      this._queue.push({ task, resolve, reject });
+      this._queue.push({ task, resolve, reject, timeoutMs });
       this._startNext();
     });
   }
@@ -166,7 +220,7 @@ export class AudioWorker {
 
     timer = setTimeout(() => {
       settle(false, new AudioUnavailableError('音频服务响应超时。'));
-    }, this._commandTimeout);
+    }, entry.timeoutMs ?? this._commandTimeout);
 
     Promise.resolve()
       .then(entry.task)
@@ -298,6 +352,111 @@ export class AudioWorker {
     const current = normalizeState(await backend.getState(), backend.name);
     if (current.muted !== muted) await backend.setMuted(muted);
     return this._publish(normalizeState(await backend.getState(), backend.name));
+  }
+
+  _cancelActiveFade() {
+    const token = this._activeFade;
+    if (!token) return;
+    token.cancelled = true;
+    if (token.wake) {
+      const wake = token.wake;
+      token.wake = null;
+      wake();
+    }
+  }
+
+  _fadeSleep(token, ms) {
+    return new Promise((resolve) => {
+      if (token.cancelled) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        token.wake = null;
+        resolve();
+      }, Math.max(0, ms));
+      token.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  async _applyRestore(targetVolume, durationMs) {
+    const backend = await this._ensureBackend();
+    const token = { cancelled: false, wake: null };
+    this._activeFade = token;
+
+    try {
+      const current = normalizeState(await backend.getState(), backend.name);
+      const target = clampVolume(targetVolume);
+
+      // Immediate restore: exactly the same semantics as setVolume.
+      if (durationMs <= 0) {
+        if (target > 0 && current.muted) await backend.setMuted(false);
+        if (target !== current.volume) await backend.setVolume(target);
+        return this._publish(normalizeState(await backend.getState(), backend.name));
+      }
+
+      if (token.cancelled) return this._publish(current);
+
+      let startVolume = current.volume;
+      let mutedDuringFade = current.muted;
+
+      if (target > 0) {
+        mutedDuringFade = false;
+        if (current.muted) {
+          // Fade in audibly from 0 instead of jumping to the old volume.
+          startVolume = 0;
+          if (current.volume !== 0) await backend.setVolume(0);
+          if (token.cancelled) {
+            return this._publish(normalizeState(await backend.getState(), backend.name));
+          }
+          await backend.setMuted(false);
+          if (token.cancelled) {
+            return this._publish(normalizeState(await backend.getState(), backend.name));
+          }
+        }
+      }
+
+      const startState = normalizeState(await backend.getState(), backend.name);
+      this._publish(startState);
+      if (startVolume === target) return { ...this._snapshot };
+
+      const delta = target - startVolume;
+      const ticks = Math.min(
+        MAX_FADE_TICKS,
+        Math.max(1, Math.round(durationMs / FADE_TICK_MS)),
+      );
+      const tickMs = durationMs / ticks;
+      let lastWritten = startVolume;
+
+      for (let tick = 1; tick <= ticks; tick += 1) {
+        await this._fadeSleep(token, tickMs);
+        if (token.cancelled) break;
+
+        const progress = tick / ticks;
+        const nextVolume =
+          tick === ticks ? target : clampVolume(startVolume + delta * progress);
+        if (nextVolume === lastWritten) continue;
+
+        await backend.setVolume(nextVolume);
+        lastWritten = nextVolume;
+        if (token.cancelled) break;
+
+        this._publish({
+          volume: nextVolume,
+          muted: mutedDuringFade,
+          device: startState.device,
+          backend: startState.backend,
+        });
+      }
+
+      // Reconcile with the real device, both after completion and cancellation.
+      return this._publish(normalizeState(await backend.getState(), backend.name));
+    } finally {
+      if (this._activeFade === token) this._activeFade = null;
+    }
   }
 
   // ---------------------------------------------------------- poll & publish

@@ -2,6 +2,7 @@
 
 export const MIN_VOLUME = 0;
 export const MAX_VOLUME = 100;
+export const MAX_RESTORE_SECONDS = 60;
 
 /** Round and clamp a volume value to an integer between 0 and 100. */
 export function clampVolume(value) {

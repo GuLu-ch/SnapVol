@@ -225,3 +225,201 @@ test('a worker keeps retrying a failing backend factory until it recovers', asyn
   ready = true;
   await waitFor(() => worker.snapshot?.volume === 42);
 });
+
+// ------------------------------------------------------------ restore fade
+
+test('restoreVolume with zero seconds behaves like setVolume', async (t) => {
+  const fake = new FakeBackend({ volume: 20, muted: true });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+  fake.calls = [];
+
+  const state = await worker.restoreVolume(55, 0);
+  assert.equal(state.volume, 55);
+  assert.equal(state.muted, false);
+  assert.deepEqual(fake.calls, [
+    ['setMuted', false],
+    ['setVolume', 55],
+  ]);
+
+  fake.calls = [];
+  fake.muted = true;
+  const zero = await worker.restoreVolume(0, 0);
+  assert.equal(zero.volume, 0);
+  assert.equal(zero.muted, true);
+  assert.deepEqual(fake.calls, [['setVolume', 0]]);
+});
+
+test('restoreVolume fades gradually over the requested duration', async (t) => {
+  const fake = new FakeBackend({ volume: 20, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+  fake.calls = [];
+
+  const events = [];
+  worker.subscribe((snapshot) => events.push(snapshot));
+
+  const started = Date.now();
+  const state = await worker.restoreVolume(60, 0.2);
+  const elapsed = Date.now() - started;
+
+  assert.equal(state.volume, 60);
+  assert.equal(state.muted, false);
+  assert.ok(elapsed >= 150, `fade finished too quickly: ${elapsed}ms`);
+  assert.ok(elapsed < 2000, `fade took too long: ${elapsed}ms`);
+
+  const volumes = fake.calls
+    .filter(([method]) => method === 'setVolume')
+    .map(([, volume]) => volume);
+  assert.deepEqual(volumes, [30, 40, 50, 60]);
+  const published = events.filter(Boolean).map((snapshot) => snapshot.volume);
+  assert.ok(published.some((volume) => volume > 20 && volume < 60), 'intermediate state was not published');
+  assert.equal(published.at(-1), 60);
+  assert.equal(state.revision, events.at(-1).revision);
+});
+
+test('restoreVolume from muted fades in audibly from zero', async (t) => {
+  const fake = new FakeBackend({ volume: 50, muted: true });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+  fake.calls = [];
+
+  const state = await worker.restoreVolume(30, 0.2);
+  assert.equal(state.volume, 30);
+  assert.equal(state.muted, false);
+
+  assert.deepEqual(fake.calls[0], ['setVolume', 0]);
+  assert.deepEqual(fake.calls[1], ['setMuted', false]);
+  const volumes = fake.calls
+    .filter(([method]) => method === 'setVolume')
+    .map(([, volume]) => volume);
+  assert.equal(volumes[0], 0);
+  assert.equal(volumes.at(-1), 30);
+  for (let i = 1; i < volumes.length; i += 1) {
+    assert.ok(volumes[i] >= volumes[i - 1], `volumes should rise: ${volumes}`);
+  }
+});
+
+test('restoreVolume to zero fades down and preserves the mute flag', async (t) => {
+  const fake = new FakeBackend({ volume: 40, muted: true });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+  fake.calls = [];
+
+  const state = await worker.restoreVolume(0, 0.15);
+  assert.equal(state.volume, 0);
+  assert.equal(state.muted, true);
+  assert.equal(fake.calls.some(([method, value]) => method === 'setMuted' && value === false), false);
+
+  const volumes = fake.calls
+    .filter(([method]) => method === 'setVolume')
+    .map(([, volume]) => volume);
+  assert.ok(volumes.length >= 2);
+  assert.equal(volumes.at(-1), 0);
+  for (let i = 1; i < volumes.length; i += 1) {
+    assert.ok(volumes[i] <= volumes[i - 1], `volumes should fall: ${volumes}`);
+  }
+});
+
+test('restoreVolume is immediate when already at the target and unmuted', async (t) => {
+  const fake = new FakeBackend({ volume: 50, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+  fake.calls = [];
+
+  const started = Date.now();
+  const state = await worker.restoreVolume(50, 5);
+  const elapsed = Date.now() - started;
+
+  assert.equal(state.volume, 50);
+  assert.equal(state.muted, false);
+  assert.ok(elapsed < 300, `no-op restore should not wait for the fade: ${elapsed}ms`);
+  assert.deepEqual(fake.calls, []);
+});
+
+test('getState returns the latest snapshot immediately during a fade', async (t) => {
+  const fake = new FakeBackend({ volume: 0, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+
+  const fade = worker.restoreVolume(100, 5);
+  await waitFor(() => (worker.snapshot?.volume ?? 0) >= 2);
+
+  const started = Date.now();
+  const state = await worker.getState();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 200, `getState blocked behind the fade for ${elapsed}ms`);
+  assert.ok(state.volume >= 2 && state.volume < 100);
+  assert.equal(state.volume, worker.snapshot.volume);
+
+  worker.cancelRestore();
+  const final = await fade;
+  assert.equal(final.volume, fake.volume);
+});
+
+test('cancelRestore stops the fade early and resolves with the interrupted state', async (t) => {
+  const fake = new FakeBackend({ volume: 0, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+
+  const started = Date.now();
+  const fade = worker.restoreVolume(100, 5);
+  await waitFor(() => (worker.snapshot?.volume ?? 0) >= 3);
+
+  assert.equal(worker.cancelRestore(), true);
+  const state = await fade;
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1500, `cancel should resolve promptly, took ${elapsed}ms`);
+  assert.ok(state.volume >= 3 && state.volume < 100);
+  assert.equal(fake.volume, state.volume);
+
+  const stoppedAt = fake.volume;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(fake.volume, stoppedAt, 'fade kept writing after cancellation');
+  assert.equal(worker.cancelRestore(), false);
+});
+
+test('a mutating command cancels an active fade automatically', async (t) => {
+  const fake = new FakeBackend({ volume: 0, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+
+  const started = Date.now();
+  const fade = worker.restoreVolume(100, 5);
+  await waitFor(() => (worker.snapshot?.volume ?? 0) >= 3);
+
+  const result = await worker.setVolume(33);
+  const elapsed = Date.now() - started;
+  assert.equal(result.volume, 33);
+  assert.equal(fake.volume, 33);
+  assert.ok(elapsed < 1500, `setVolume waited for the fade, took ${elapsed}ms`);
+
+  const interrupted = await fade;
+  assert.ok(interrupted.volume >= 3 && interrupted.volume < 100);
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(fake.volume, 33, 'fade resumed after a newer command');
+});
+
+test('stepVolume and setMuted also cancel an active fade', async (t) => {
+  const fake = new FakeBackend({ volume: 0, muted: false });
+  const worker = await createWorker(t, () => fake, { pollInterval: 5000 });
+  await worker.getState();
+
+  const fade = worker.restoreVolume(100, 5);
+  await waitFor(() => (worker.snapshot?.volume ?? 0) >= 3);
+  const stepped = await worker.stepVolume(1);
+  await fade;
+  assert.equal(stepped.volume, fake.volume);
+  assert.ok(stepped.volume < 100);
+
+  const fade2 = worker.restoreVolume(100, 5);
+  await waitFor(() => (worker.snapshot?.volume ?? 0) > stepped.volume);
+  const muted = await worker.setMuted(true);
+  await fade2;
+  assert.equal(muted.muted, true);
+  assert.equal(fake.muted, true);
+  const stoppedAt = fake.volume;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(fake.volume, stoppedAt);
+});
